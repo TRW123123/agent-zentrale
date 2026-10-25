@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { DeviceLease, sha256 } from '../src/device-lease.mjs';
 import { createRelay, redact } from '../src/relay.mjs';
@@ -66,4 +67,61 @@ test('queue waits for occupied device and hands off', async t => {
 });
 test('redaction', () => {
   for (const s of ['Bearer hidden', 'lease_token=hidden', '{"password":"hidden"}']) assert.ok(!redact(s).includes('hidden'));
+});
+
+test('stale guards recover while fresh live guards stay busy', t => {
+  const config = fixture(t);
+  const child = spawnSync(process.execPath, ['-e', '']);
+  assert.equal(child.status, 0);
+  for (const kind of ['dead', 'old', 'live', 'missing']) {
+    const lease = new DeviceLease(config.leaseDir, kind, 'worker', 60, () => 100, 5);
+    fs.mkdirSync(lease.guard, { mode: 0o700 });
+    const owner = { pid: kind === 'dead' ? child.pid : process.pid,
+      hostname: kind === 'old' ? 'foreign-host' : os.hostname(),
+      nonce: 'previous', created_at: kind === 'old' ? 90 : 100 };
+    if (kind === 'missing') fs.utimesSync(lease.guard, 90, 90);
+    else fs.writeFileSync(path.join(lease.guard, 'owner.json'), JSON.stringify(owner));
+    if (kind === 'live') {
+      assert.throws(() => lease.acquire(), /lease mutation busy/);
+      assert.deepEqual(JSON.parse(fs.readFileSync(path.join(lease.guard, 'owner.json'))), owner);
+    } else {
+      lease.acquire();
+      assert.equal(fs.existsSync(lease.guard), false);
+      lease.release();
+    }
+  }
+});
+test('guard replaced during stale check survives', t => {
+  class ReplacingLease extends DeviceLease {
+    guardStale() {
+      const stale = super.guardStale();
+      fs.renameSync(this.guard, this.guard + '.previous');
+      fs.mkdirSync(this.guard, { mode: 0o700 });
+      fs.writeFileSync(path.join(this.guard, 'owner.json'), JSON.stringify({ nonce: 'fresh', created_at: 100 }));
+      return stale;
+    }
+  }
+  const lease = new ReplacingLease(fixture(t).leaseDir, 'guard-test', 'worker', 60, () => 100, 5);
+  fs.mkdirSync(lease.guard, { mode: 0o700 });
+  fs.writeFileSync(path.join(lease.guard, 'owner.json'), JSON.stringify({ nonce: 'old', created_at: 90 }));
+  assert.throws(() => lease.acquire(), /lease mutation busy/);
+  assert.ok(fs.statSync(lease.guard).isDirectory());
+  assert.equal(JSON.parse(fs.readFileSync(path.join(lease.guard, 'owner.json'))).nonce, 'fresh');
+  assert.equal(fs.existsSync(lease.path), false);
+});
+test('guard owner permissions and nonce checked on cleanup', t => {
+  const lease = new DeviceLease(fixture(t).leaseDir, 'guard-test', 'worker');
+  let ownerPath;
+  lease.locked(() => {
+    ownerPath = path.join(lease.guard, 'owner.json');
+    assert.equal(fs.statSync(ownerPath).mode & 0o777, 0o600);
+    assert.equal(fs.statSync(lease.guard).mode & 0o777, 0o700);
+    const owner = JSON.parse(fs.readFileSync(ownerPath));
+    assert.equal(owner.pid, process.pid);
+    assert.equal(owner.hostname, os.hostname());
+    assert.ok(owner.nonce);
+    owner.nonce = 'replacement';
+    fs.writeFileSync(ownerPath, JSON.stringify(owner));
+  });
+  assert.equal(fs.existsSync(ownerPath), true);
 });

@@ -20,9 +20,16 @@ A sibling `.guard` directory serializes **all** mutations, including takeover,
 renewal and release, across both implementations. Busy guards fail immediately;
 callers may retry acquisition with bounded backoff. This prevents a stale reader
 from deleting a new owner's record. Corrupt records fail closed. A crash inside
-a mutation may leave a guard behind: stop every process using that resource,
-inspect ownership and external effects, then remove the abandoned guard manually.
-Never clear a guard merely because a lease appears expired.
+a mutation may leave a guard behind. Each guard contains a private `owner.json`
+with PID, hostname, random nonce, and creation time. Guards recover automatically
+when the local owner PID is dead, or after 10 seconds; missing or unreadable owner
+files use the directory modification time instead. Configure the timeout with
+`LEASE_GUARD_STALE_SECONDS`, Python's `guard_stale_seconds` constructor argument,
+or Node's sixth `guardStaleSeconds` argument. Recovery atomically renames the
+stale guard before removing it; cleanup checks the owner's nonce. Fresh live
+guards remain busy. Set the timeout longer than expected mutation durations,
+since an operation stalled beyond it can lose its guard.
+Guards are cooperative and best-effort; the critical section is very short, so keep `LEASE_GUARD_STALE_SECONDS` well above it.
 
 These leases are cooperative local coordination, not distributed fencing.
 Clocks must agree and stalled processes must check cancellation before actions.

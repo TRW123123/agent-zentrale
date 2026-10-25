@@ -3,6 +3,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import socket
+import subprocess
+import sys
 import threading
 import unittest
 from types import SimpleNamespace
@@ -39,6 +42,61 @@ class LeaseTests(unittest.TestCase):
             with self.assertRaises(LeaseLostError): a.release()
             with self.assertRaises(LeaseLostError): a.renew()
             b.release()
+    def test_guard_recovery(self):
+        child = subprocess.Popen([sys.executable, '-c', 'pass'])
+        child.wait()
+        for kind in ['dead', 'old', 'live', 'missing']:
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as d:
+                lease = Lease(d, 'guard-test', 'worker', clock=lambda: 100, guard_stale_seconds=5)
+                lease.guard.mkdir(mode=0o700)
+                if kind == 'missing':
+                    os.utime(lease.guard, (90, 90))
+                else:
+                    owner = {'pid': child.pid if kind == 'dead' else os.getpid(),
+                             'hostname': 'foreign-host' if kind == 'old' else socket.gethostname(),
+                             'nonce': 'previous', 'created_at': 90 if kind == 'old' else 100}
+                    (lease.guard / 'owner.json').write_text(json.dumps(owner))
+                if kind == 'live':
+                    with self.assertRaisesRegex(ConflictError, 'lease mutation busy'): lease.acquire()
+                    self.assertEqual(json.loads((lease.guard / 'owner.json').read_text()), owner)
+                else:
+                    lease.acquire()
+                    self.assertFalse(lease.guard.exists())
+                    lease.release()
+
+    def test_guard_replaced_during_stale_check_survives(self):
+        class ReplacingLease(Lease):
+            def _guard_stale(self):
+                stale = super()._guard_stale()
+                self.guard.rename(self.guard.with_name('previous.guard'))
+                self.guard.mkdir(mode=0o700)
+                (self.guard / 'owner.json').write_text(json.dumps({'nonce': 'fresh', 'created_at': 100}))
+                return stale
+
+        with tempfile.TemporaryDirectory() as d:
+            lease = ReplacingLease(d, 'guard-test', 'worker', clock=lambda: 100, guard_stale_seconds=5)
+            lease.guard.mkdir(mode=0o700)
+            (lease.guard / 'owner.json').write_text(json.dumps({'nonce': 'old', 'created_at': 90}))
+            with self.assertRaisesRegex(ConflictError, 'lease mutation busy'): lease.acquire()
+            self.assertTrue(lease.guard.is_dir())
+            self.assertEqual(json.loads((lease.guard / 'owner.json').read_text())['nonce'], 'fresh')
+            self.assertFalse(lease.path.exists())
+
+    def test_guard_owner_permissions_and_nonce(self):
+        with tempfile.TemporaryDirectory() as d:
+            lease = Lease(d, 'guard-test', 'worker')
+            with lease._locked():
+                owner_path = lease.guard / 'owner.json'
+                self.assertEqual(owner_path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(lease.guard.stat().st_mode & 0o777, 0o700)
+                owner = json.loads(owner_path.read_text())
+                self.assertEqual(owner['pid'], os.getpid())
+                self.assertEqual(owner['hostname'], socket.gethostname())
+                self.assertTrue(owner['nonce'])
+                owner['nonce'] = 'replacement'
+                owner_path.write_text(json.dumps(owner))
+            self.assertTrue(owner_path.exists())
+
     def test_context(self):
         with tempfile.TemporaryDirectory() as d:
             with Lease(d, 'login-example', 'worker') as lease: self.assertTrue(lease.path.exists())

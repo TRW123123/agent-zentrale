@@ -1,18 +1,74 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 export class DeviceLease {
-  constructor(directory, resource, owner, ttl = 60, clock = () => Date.now() / 1000) {
+  constructor(directory, resource, owner, ttl = 60, clock = () => Date.now() / 1000, guardStaleSeconds = Number(process.env.LEASE_GUARD_STALE_SECONDS ?? 10)) {
     if (!Number.isFinite(ttl) || ttl <= 0) throw new Error('positive TTL required');
+    if (!Number.isFinite(guardStaleSeconds) || guardStaleSeconds <= 0) throw new Error('positive guard stale timeout required');
+    this.guardStaleSeconds = guardStaleSeconds;
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.path = path.join(directory, `${sha256(resource)}.json`);
     this.guard = this.path.replace(/\.json$/, '.guard');
     Object.assign(this, { owner, ttl, clock, token: randomBytes(32).toString('hex') });
   }
+  guardOwner(guard = this.guard) {
+    try { return JSON.parse(fs.readFileSync(path.join(guard, 'owner.json'), 'utf8')); }
+    catch (e) { if (e instanceof SyntaxError || e.code) return null; throw e; }
+  }
+  guardIdentity(guard) {
+    try {
+      const stat = fs.statSync(guard, { bigint: true });
+      return [stat.dev, stat.ino, this.guardOwner(guard)?.nonce];
+    } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
+  }
+  guardStale() {
+    const owner = this.guardOwner();
+    if (owner && typeof owner === 'object') {
+      if (Number.isFinite(owner.created_at) && this.clock() - owner.created_at > this.guardStaleSeconds) return true;
+      if (owner.hostname === os.hostname() && Number.isInteger(owner.pid) && owner.pid > 0) {
+        try { process.kill(owner.pid, 0); }
+        catch (e) { if (e.code === 'ESRCH') return true; if (e.code !== 'EPERM') throw e; }
+      }
+      if (Number.isFinite(owner.created_at)) return false;
+    }
+    try { return this.clock() - fs.statSync(this.guard).mtimeMs / 1000 > this.guardStaleSeconds; }
+    catch (e) { if (e.code === 'ENOENT') return false; throw e; }
+  }
   locked(fn) {
-    fs.mkdirSync(this.guard, { mode: 0o700 });
-    try { return fn(); } finally { fs.rmdirSync(this.guard); }
+    const nonce = randomBytes(16).toString('hex');
+    try { fs.mkdirSync(this.guard, { mode: 0o700 }); }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      const identity = this.guardIdentity(this.guard);
+      if (!identity || !this.guardStale()) throw new Error('lease mutation busy');
+      const stale = this.guard + '.stale-' + randomBytes(16).toString('hex');
+      try { fs.renameSync(this.guard, stale); }
+      catch (e) { if (e.code === 'ENOENT') throw new Error('lease mutation busy'); throw e; }
+      const renamed = this.guardIdentity(stale);
+      if (!renamed || identity.some((value, i) => value !== renamed[i])) {
+        try {
+          try { fs.lstatSync(this.guard); }
+          catch (e) { if (e.code === 'ENOENT') fs.renameSync(stale, this.guard); }
+        } catch {}
+        throw new Error('lease mutation busy');
+      }
+      fs.rmSync(stale, { recursive: true });
+      try { fs.mkdirSync(this.guard, { mode: 0o700 }); }
+      catch (e) { if (e.code === 'EEXIST') throw new Error('lease mutation busy'); throw e; }
+    }
+    try {
+      const fd = fs.openSync(path.join(this.guard, 'owner.json'), 'wx', 0o600);
+      try { fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, hostname: os.hostname(), nonce, created_at: this.clock() })); }
+      finally { fs.closeSync(fd); }
+      return fn();
+    } finally {
+      if (this.guardOwner()?.nonce === nonce) {
+        fs.unlinkSync(path.join(this.guard, 'owner.json'));
+        fs.rmdirSync(this.guard);
+      }
+    }
   }
   read() {
     try { return JSON.parse(fs.readFileSync(this.path, 'utf8')); }

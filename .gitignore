@@ -1,0 +1,9 @@
+.env
+*.token
+runs/
+evidence/
+leases/
+__pycache__/
+*.pyc
+node_modules/
+private/

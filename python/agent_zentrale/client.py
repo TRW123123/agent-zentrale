@@ -1,0 +1,54 @@
+import hashlib
+import json
+from pathlib import Path
+from urllib import request, error, parse
+from .errors import ZentraleError, RetryableError, PermanentError, classify_http, redact
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, *args): return None
+
+def transport(method, url, headers, body):
+    try:
+        with request.build_opener(NoRedirect).open(request.Request(url, data=body, headers=headers, method=method), timeout=30) as response:
+            return response.status, response.read()
+    except error.HTTPError as exc:
+        return exc.code, exc.read()
+
+class Client:
+    def __init__(self, config, transport=transport):
+        self.config, self.transport = config, transport
+
+    def _send(self, path, data, content_type='application/json', extra=None):
+        headers = {'Authorization': 'Bearer ' + self.config.token, 'Content-Type': content_type}
+        headers.update(extra or {})
+        try:
+            status, body = self.transport('POST', self.config.url + path, headers, data)
+        except Exception:
+            raise RetryableError('transport failed') from None
+        if not 200 <= status < 300:
+            message = redact(body.decode('utf-8', 'replace').replace(self.config.token, '[redacted]'))
+            raise classify_http(status)(message) from None
+        try: return json.loads(body)
+        except (ValueError, TypeError): raise PermanentError('invalid JSON response') from None
+
+    def _action(self, action, **args):
+        return self._send('/api/actions', json.dumps({'action': action, 'args': args}).encode())
+
+    def claim(self, job_id=None):
+        return self._action('claim', worker=self.config.worker_id, **({'job_id': job_id} if job_id else {}))
+    def heartbeat(self, job_id, lease_token):
+        return self._action('heartbeat', job_id=job_id, lease_token=lease_token)
+    def complete(self, job_id, lease_token, result):
+        return self._action('complete', job_id=job_id, lease_token=lease_token, result=result)
+    def fail(self, job_id, lease_token, reason):
+        return self._action('fail', job_id=job_id, lease_token=lease_token, reason=redact(str(reason).replace(self.config.token, '[redacted]').replace(lease_token, '[redacted]')))
+    def resolve(self, job_id, note):
+        return self._action('resolve', job_id=job_id, disposition='requeue', note=redact(note))
+    def upload_document(self, job_id, lease_token, path):
+        path = Path(path)
+        data = path.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        result = self._send('/api/documents?' + parse.urlencode({'job_id': job_id}), data, 'application/octet-stream',
+                            {'X-File-Name': parse.quote(path.name), 'X-Content-SHA256': digest, 'X-Lease-Token': lease_token})
+        if result.get('sha256') != digest: raise PermanentError('document checksum mismatch')
+        return result

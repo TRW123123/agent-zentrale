@@ -1,0 +1,8 @@
+{
+  "steps": [
+    {"action": "goto", "url": "https://site.example.com"},
+    {"action": "expect_text", "text": "Example"},
+    {"action": "screenshot"},
+    {"action": "pdf"}
+  ]
+}

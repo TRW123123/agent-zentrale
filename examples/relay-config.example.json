@@ -1,0 +1,8 @@
+{
+  "tokenFile": "./private/relay.token",
+  "projects": ["demo-project"],
+  "targets": ["phone-example"],
+  "stateDir": "runs/relay",
+  "leaseDir": "leases",
+  "owner": "worker-example"
+}

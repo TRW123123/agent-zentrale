@@ -11,6 +11,13 @@ import time
 from contextlib import contextmanager
 from .errors import ConflictError, LeaseLostError
 
+def assert_private_dir(directory):
+    directory = Path(directory)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.stat().st_mode & 0o077:
+        raise PermissionError('directory must not be group or world accessible')
+    return directory
+
 class Lease:
     def __init__(self, directory, resource, owner, ttl=60, clock=time.time, guard_stale_seconds=None):
         if not math.isfinite(ttl) or ttl <= 0: raise ValueError('positive TTL required')
@@ -19,8 +26,7 @@ class Lease:
         if not math.isfinite(guard_stale_seconds) or guard_stale_seconds <= 0:
             raise ValueError('positive guard stale timeout required')
         self.guard_stale_seconds = guard_stale_seconds
-        self.directory = Path(directory)
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory = assert_private_dir(directory)
         self.path = self.directory / (hashlib.sha256(resource.encode()).hexdigest() + '.json')
         self.guard = self.path.with_suffix('.guard')
         self.owner, self.ttl, self.clock = owner, ttl, clock
@@ -39,15 +45,17 @@ class Lease:
     def _guard_stale(self):
         owner = self._guard_owner()
         if isinstance(owner, dict):
-            created = owner.get('created_at')
-            if isinstance(created, (int, float)) and self.clock() - created > self.guard_stale_seconds:
-                return True
             pid = owner.get('pid')
             if owner.get('hostname') == socket.gethostname() and type(pid) is int and pid > 0:
                 try: os.kill(pid, 0)
                 except ProcessLookupError: return True
-                except PermissionError: pass
-            if isinstance(created, (int, float)): return False
+                except PermissionError: return False
+                else: return False
+            created = owner.get('created_at')
+            if isinstance(created, (int, float)) and not isinstance(created, bool) and self.clock() - created > self.guard_stale_seconds:
+                return True
+            if isinstance(created, (int, float)) and not isinstance(created, bool):
+                return False
         try: return self.clock() - self.guard.stat().st_mtime > self.guard_stale_seconds
         except FileNotFoundError: return False
 
@@ -74,6 +82,8 @@ class Lease:
             with os.fdopen(fd, 'w') as stream:
                 json.dump({'pid': os.getpid(), 'hostname': socket.gethostname(),
                            'nonce': nonce, 'created_at': self.clock()}, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
             yield
         finally:
             owner = self._guard_owner()
@@ -81,9 +91,38 @@ class Lease:
                 (self.guard / 'owner.json').unlink()
                 self.guard.rmdir()
 
+    def _quarantine(self):
+        if self.path.exists():
+            os.replace(self.path, self.path.with_name(self.path.name + '.corrupt-' + secrets.token_hex(4)))
+
     def _read(self):
-        try: return json.loads(self.path.read_text())
+        try: text = self.path.read_text()
         except FileNotFoundError: return None
+        try: data = json.loads(text)
+        except ValueError:
+            self._quarantine()
+            raise LeaseLostError('corrupt lease record') from None
+        if not isinstance(data, dict):
+            self._quarantine()
+            raise LeaseLostError('corrupt lease record')
+        return data
+
+    def _atomic_write(self, path, text):
+        tmp = path.with_name(path.name + '.tmp-' + secrets.token_hex(8))
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, 'w') as stream:
+                stream.write(text)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except Exception:
+            try: os.unlink(tmp)
+            except OSError: pass
+            raise
+        os.replace(tmp, path)
+        dirfd = os.open(path.parent, os.O_RDONLY)
+        try: os.fsync(dirfd)
+        finally: os.close(dirfd)
 
     def _record(self):
         return {'owner': self.owner, 'token_hash': hashlib.sha256(self.token.encode()).hexdigest(), 'expires_at': self.clock() + self.ttl}
@@ -92,21 +131,25 @@ class Lease:
         with self._locked():
             record = self._read()
             if record:
-                if record['expires_at'] > self.clock(): raise ConflictError('resource occupied')
+                if record.get('expires_at', 0) > self.clock(): raise ConflictError('resource occupied')
                 self.path.unlink()
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, 'w') as stream: json.dump(self._record(), stream)
+            self._atomic_write(self.path, json.dumps(self._record()))
         return self
 
     def _owned(self):
         record = self._read()
-        if not record or record['owner'] != self.owner or not secrets.compare_digest(record['token_hash'], hashlib.sha256(self.token.encode()).hexdigest()) or record['expires_at'] <= self.clock():
+        digest = hashlib.sha256(self.token.encode()).hexdigest()
+        token_hash = record.get('token_hash') if isinstance(record, dict) else None
+        expires = record.get('expires_at') if isinstance(record, dict) else None
+        if (not record or record.get('owner') != self.owner or not isinstance(token_hash, str) or len(token_hash) != len(digest)
+                or not secrets.compare_digest(token_hash, digest) or isinstance(expires, bool) or not isinstance(expires, (int, float))
+                or expires <= self.clock()):
             raise LeaseLostError('lease no longer owned')
 
     def renew(self):
         with self._locked():
             self._owned()
-            self.path.write_text(json.dumps(self._record()))
+            self._atomic_write(self.path, json.dumps(self._record()))
 
     def release(self):
         with self._locked():

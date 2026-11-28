@@ -16,5 +16,6 @@ def classify_http(status):
     return PermanentError
 
 def redact(text):
-    text = re.sub(r'(?i)\bBearer\s+[^\s"\',;]+', 'Bearer [redacted]', str(text))
+    text = re.sub(r'(?i)\bBearer(?:%20|\s+)[^\s"\',;]+', 'Bearer [redacted]', str(text))
+    text = re.sub(r'(?i)(://[^/\s:@]+:)[^@\s/]+@', r'\1[redacted]@', text)
     return re.sub(r'''(?ix)(["']?(?:[\w-]*(?:token|secret|password|api[_-]?key|authorization)[\w-]*)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)''', r'\1[redacted]', text)

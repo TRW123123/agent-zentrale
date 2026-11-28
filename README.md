@@ -44,16 +44,18 @@ def handler(spec, cancelled):
 run_once(client, handler, resource='login-example')
 ```
 
-`run_loop(client, handler, stop_event)` adds polling. Handlers must check the
-cancellation event before each external action and stop if it is set. A thread
-cannot forcibly stop a handler; use an isolated process for untrusted code.
+`run_loop(client, handler, stop_event)` adds polling. Each handler runs in a
+forked child. A failed heartbeat terminates that child. Handlers should still
+check the cancellation event before each external action.
 
 The browser runner accepts [this example](examples/job-spec.browser.json).
 Playwright and its browser are optional, separately installed runtime components;
 they are imported only when `browser_runner.run(spec, output_directory)` runs.
-Validation and tests work without them. `BROWSER_ALLOWED_HOSTS` restricts requests
-by exact hostname, including redirects and subresources. The runner rejects
-arbitrary JavaScript steps, but visited pages still execute their own scripts.
+Validation and tests work without them. `BROWSER_ALLOWED_HOSTS` is required.
+Requests must be `https` on port 443, and names that resolve to a non-global
+address are rejected, including redirects and subresources. `run` requires
+`approved_spec_hash` of the exact spec. The runner rejects arbitrary JavaScript
+steps, but visited pages still execute their own scripts.
 Use a disposable browser environment and controlled network access.
 
 For a relay, import `createRelay(config, deliver)` and optionally
@@ -61,7 +63,9 @@ For a relay, import `createRelay(config, deliver)` and optionally
 adapter; check its abort signal before external actions. See the
 [example configuration](examples/relay-config.example.json). The executable
 `node node/src/relay.mjs` binds to loopback and deliberately refuses delivery
-until you supply an adapter in your integration. A valid delivery is an
+until you supply an adapter in your integration. The process requires separate
+bearer and HMAC secret files, `RELAY_ALLOWED_TARGETS`, and refuses a
+non-loopback bind unless TLS certificate and key files are set. A valid delivery is an
 authenticated transport message, not human approval to publish anything.
 
 ## Configuration

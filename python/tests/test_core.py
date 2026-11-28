@@ -9,9 +9,11 @@ import sys
 import threading
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 from agent_zentrale.errors import *
 from agent_zentrale.lease import Lease
-from agent_zentrale.client import Client
+from agent_zentrale.client import Client, read_bounded
+from agent_zentrale.config import Config
 from agent_zentrale.browser_runner import validate_spec
 from agent_zentrale.worker import run_once, spec_hash
 
@@ -42,6 +44,37 @@ class LeaseTests(unittest.TestCase):
             with self.assertRaises(LeaseLostError): a.release()
             with self.assertRaises(LeaseLostError): a.renew()
             b.release()
+
+    def test_private_directory_corrupt_record_and_short_hash(self):
+        with tempfile.TemporaryDirectory() as d:
+            shared = Path(d) / 'shared'
+            shared.mkdir()
+            os.chmod(shared, 0o755)
+            with self.assertRaises(PermissionError):
+                Lease(shared, 'phone-example', 'worker')
+            lease = Lease(d, 'phone-example', 'worker', clock=lambda: 100)
+            lease.path.write_text('{')
+            with self.assertRaises(LeaseLostError):
+                lease.acquire()
+            self.assertFalse(lease.path.exists())
+            self.assertTrue(any('.corrupt-' in path.name for path in Path(d).iterdir()))
+            owned = Lease(d, 'other-phone', 'worker', clock=lambda: 100).acquire()
+            record = json.loads(owned.path.read_text())
+            record['token_hash'] = 'abcd'
+            owned.path.write_text(json.dumps(record))
+            with self.assertRaises(LeaseLostError):
+                owned.renew()
+
+    def test_live_owner_is_not_displaced_by_age(self):
+        with tempfile.TemporaryDirectory() as d:
+            lease = Lease(d, 'guard-test', 'worker', clock=lambda: 100, guard_stale_seconds=5)
+            lease.guard.mkdir(mode=0o700)
+            (lease.guard / 'owner.json').write_text(json.dumps({
+                'pid': os.getpid(), 'hostname': socket.gethostname(), 'nonce': 'held', 'created_at': 0}))
+            with self.assertRaisesRegex(ConflictError, 'lease mutation busy'):
+                lease.acquire()
+            self.assertTrue((lease.guard / 'owner.json').exists())
+
     def test_guard_recovery(self):
         child = subprocess.Popen([sys.executable, '-c', 'pass'])
         child.wait()
@@ -114,7 +147,8 @@ class LeaseTests(unittest.TestCase):
             winners[0].release()
 
 class ClientTests(unittest.TestCase):
-    def config(self): return SimpleNamespace(url='https://zentrale.example.com', token='example-sensitive', worker_id='worker-example')
+    def config(self, evidence_dir='evidence'):
+        return SimpleNamespace(url='https://zentrale.example.com', token='example-sensitive', worker_id='worker-example', evidence_dir=evidence_dir)
     def test_actions(self):
         calls = []
         def transport(*args): calls.append(args); return 200, b'{}'
@@ -135,20 +169,44 @@ class ClientTests(unittest.TestCase):
                 self.assertEqual(headers['X-Content-SHA256'], digest)
                 self.assertEqual(headers['X-Lease-Token'], 'lease-example')
                 return 200, json.dumps({'sha256': digest}).encode()
-            self.assertEqual(Client(self.config(), transport).upload_document('job-example', 'lease-example', p)['sha256'], digest)
+            self.assertEqual(Client(self.config(d), transport).upload_document('job-example', 'lease-example', p)['sha256'], digest)
+            outside_dir = tempfile.mkdtemp()
+            self.addCleanup(lambda: __import__('shutil').rmtree(outside_dir, ignore_errors=True))
+            outside = Path(outside_dir) / 'outside.json'
+            outside.write_text('nope')
+            with self.assertRaises(PermanentError):
+                Client(self.config(d), transport).upload_document('job-example', 'lease-example', outside)
+            link = Path(d) / 'link.json'
+            link.symlink_to(p)
+            with self.assertRaises(PermanentError):
+                Client(self.config(d), transport).upload_document('job-example', 'lease-example', link)
+
+    def test_bounded_read(self):
+        class Stream:
+            def read(self, size): return b'x' * size
+        with self.assertRaises(RetryableError):
+            read_bounded(Stream(), limit=8)
 
 class BrowserTests(unittest.TestCase):
     def test_allowed(self):
-        validate_spec({'steps': [{'action': 'goto', 'url': 'https://site.example.com'}, {'action': 'screenshot'}]})
+        with patch('agent_zentrale.browser_runner._addresses', return_value=['1.1.1.1']):
+            validate_spec({'steps': [{'action': 'goto', 'url': 'https://site.example.com'}, {'action': 'screenshot'}]}, {'site.example.com'})
     def test_reject(self):
-        for step in [{'action': x} for x in ['evaluate', 'js', 'script']] + [{'action': 'goto', 'url': 'file:///example'}, {'action': 'goto', 'url': 'javascript:alert(1)'}, {'action': 'click', 'selector': 'button', 'script': 'bad'}]:
-            with self.assertRaises(ValueError): validate_spec({'steps': [step]})
-        with self.assertRaises(ValueError): validate_spec({'steps': [{'action': 'goto', 'url': 'https://other.example.com'}]}, {'site.example.com'})
+        hosts = {'site.example.com', '10.0.0.1', '169.254.169.254', '127.0.0.1'}
+        for step in [{'action': x} for x in ['evaluate', 'js', 'script']] + [{'action': 'goto', 'url': 'file:///example'}, {'action': 'goto', 'url': 'javascript:alert(1)'}, {'action': 'goto', 'url': 'http://site.example.com'}, {'action': 'goto', 'url': 'https://site.example.com:8443'}, {'action': 'click', 'selector': 'button', 'script': 'bad'}]:
+            with self.assertRaises(ValueError): validate_spec({'steps': [step]}, hosts)
+        for url in ['https://other.example.com', 'https://10.0.0.1/', 'https://169.254.169.254/', 'https://127.0.0.1/']:
+            with self.assertRaises(ValueError): validate_spec({'steps': [{'action': 'goto', 'url': url}]}, hosts)
+        with self.assertRaises(ValueError):
+            validate_spec({'steps': [{'action': 'goto', 'url': 'https://site.example.com'}]}, set())
+        with patch('agent_zentrale.browser_runner._addresses', return_value=['10.0.0.1']):
+            with self.assertRaises(ValueError):
+                validate_spec({'steps': [{'action': 'goto', 'url': 'https://site.example.com'}]}, {'site.example.com'})
 
 class WorkerTests(unittest.TestCase):
-    def execute(self, handler, approval=True, heartbeat_error=False, interval=10):
+    def execute(self, handler, approval=True, heartbeat_error=False, interval=10, spec=None):
         with tempfile.TemporaryDirectory() as d:
-            spec = {'requires_approval': True}
+            spec = {'requires_approval': True} if spec is None else spec
             job = {'id': 'job-example', 'spec': spec, 'spec_hash': spec_hash(spec), 'approved_spec_hash': spec_hash(spec) if approval else None}
             class Fake:
                 config = SimpleNamespace(lease_dir=d, worker_id='worker-example')
@@ -170,6 +228,12 @@ class WorkerTests(unittest.TestCase):
     def test_approval(self):
         def handler(*args): self.fail('handler must not run')
         self.assertIn('blocked:', str(self.execute(handler, approval=False)))
+    def test_missing_approval_flag(self):
+        def handler(*args): raise AssertionError('handler must not run')
+        self.assertIn('blocked:', str(self.execute(handler, spec={'task': 'read'})))
+    def test_internal_job(self):
+        spec = {'requires_approval': False, 'task': 'read'}
+        self.assertEqual(self.execute(lambda spec, stop: {'verdict': 'pass'}, spec=spec)[0][0], 'complete')
     def test_heartbeat_loss(self):
         def handler(spec, stop): self.assertTrue(stop.wait(1)); return {}
         with self.assertRaises(LeaseLostError): self.execute(handler, heartbeat_error=True, interval=0.01)
@@ -204,10 +268,32 @@ class BrowserVerdictTests(unittest.TestCase):
                 def __enter__(self): return self
                 def __exit__(self, *args): pass
             fake = SimpleNamespace(sync_playwright=Playwright)
-            with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules, {'playwright': SimpleNamespace(), 'playwright.sync_api': fake}):
-                report = run({'steps': [{'action': 'goto', 'url': 'https://site.example.com'}]}, d)
+            spec = {'steps': [{'action': 'goto', 'url': 'https://site.example.com'}]}
+            with tempfile.TemporaryDirectory() as d, patch.dict(sys.modules, {'playwright': SimpleNamespace(), 'playwright.sync_api': fake}), patch('agent_zentrale.browser_runner._addresses', return_value=['1.1.1.1']):
+                report = run(spec, d, hosts={'site.example.com'}, approved_spec_hash=spec_hash(spec))
                 self.assertEqual(report['verdict'], 'fail')
                 self.assertEqual(json.loads((Path(d) / 'report.json').read_text())['verdict'], 'fail')
                 self.assertNotIn('private page detail', json.dumps(report))
+
+class ConfigTests(unittest.TestCase):
+    def test_loopback_http_and_secret_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            secret = Path(d) / 'token'
+            secret.write_text('a' * 32 + '\n')
+            os.chmod(secret, 0o600)
+            env = {'AGENT_ZENTRALE_URL': 'http://127.0.0.1:8080', 'AGENT_ZENTRALE_TOKEN_FILE': str(secret), 'AGENT_ZENTRALE_WORKER_ID': 'worker-example'}
+            with patch.dict(os.environ, env):
+                self.assertTrue(Config.from_env().url.startswith('http://127.0.0.1'))
+            env['AGENT_ZENTRALE_URL'] = 'http://files.example'
+            with patch.dict(os.environ, env):
+                with self.assertRaises(ValueError): Config.from_env()
+            os.chmod(secret, 0o644)
+            env['AGENT_ZENTRALE_URL'] = 'https://zentrale.example.com'
+            with patch.dict(os.environ, env):
+                with self.assertRaises(ValueError): Config.from_env()
+            os.chmod(secret, 0o600)
+            secret.write_text('short\n')
+            with patch.dict(os.environ, env):
+                with self.assertRaises(ValueError): Config.from_env()
 
 if __name__ == '__main__': unittest.main()

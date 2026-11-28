@@ -1,5 +1,6 @@
 {
   "tokenFile": "./private/relay.token",
+  "hmacSecretFile": "./private/relay.hmac",
   "projects": ["demo-project"],
   "targets": ["phone-example"],
   "stateDir": "runs/relay",

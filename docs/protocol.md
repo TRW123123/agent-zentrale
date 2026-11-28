@@ -116,8 +116,10 @@ Wake-up payload:
 Recommend `X-Signature-SHA256`: lowercase hexadecimal HMAC-SHA256 of the exact raw
 request bytes using a separately provisioned secret. Verify it before parsing,
 check expiry, deduplicate event IDs, then claim from the server. A wake-up grants
-no job ownership. For the included relay, the same header authenticates delivery
-and uses `RELAY_AUTH_TOKEN_FILE` as its HMAC secret; alternatively use Bearer auth.
+no job ownership. For the included relay, that header is checked with
+`RELAY_HMAC_SECRET_FILE`, which must differ from `RELAY_AUTH_TOKEN_FILE`. Bearer
+auth remains available. `expires_at` must be within five minutes, and
+`RELAY_ALLOWED_TARGETS` is required.
 Relay delivery has this separate shape:
 
 ```json
